@@ -1,0 +1,444 @@
+#!/usr/bin/env bash
+# sccs — Suspicious Connection & Behaviour Surveillance System
+# Team-B12 | ENSET Mohammedia | Mini-Projet Shell | 2026
+#
+# Synopsis:
+#   sccs [OPTIONS] <target>
+#
+# <target> is mandatory: an IP address, username, or the keyword "all".
+
+set -uo pipefail
+
+# ── Resolve project root (works regardless of how/where script is called) ──
+readonly SCCS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export SCCS_ROOT
+
+# ── Source core libraries ─────────────────────────────────────────────────
+source "${SCCS_ROOT}/lib/logging.sh"
+source "${SCCS_ROOT}/lib/checks.sh"
+
+# ── Defaults ─────────────────────────────────────────────────────────────
+MODE=""          # fork | thread | subshell | "" (sequential)
+LOG_DIR=""
+LOG_FILE=""
+RESET=0
+AUTOBLOCK=0
+EXPORT_FILE=""
+THRESHOLD=5
+VERBOSE=0
+INTERVAL=5
+TARGET=""
+export VERBOSE
+
+# ── Help text ─────────────────────────────────────────────────────────────
+show_help() {
+cat <<'EOF'
+NAME
+    sccs — Suspicious Connection & Behaviour Surveillance System
+
+SYNOPSIS
+    sccs [OPTIONS] <target>
+
+DESCRIPTION
+    sccs is a real-time Linux security surveillance daemon that monitors:
+      Task 1  SSH brute-force attacks        (tail -F /var/log/auth.log)
+      Task 2  Suspicious TCP connections     (polls ss -tnp)
+      Task 3  Sensitive file integrity       (inotify kernel events)
+      Task 4  Connected user sessions        (polls who)
+
+    <target> is mandatory. It must be one of:
+      all              Monitor everything (all IPs and users)
+      <IPv4 address>   Monitor a specific source IP
+      <username>       Monitor a specific user account
+
+    The daemon runs indefinitely until killed with Ctrl+C or SIGTERM.
+
+OPTIONS
+    -h             Display this help text and exit.
+    -f             Fork mode: each task runs as a separate child process (&).
+    -t             Thread mode: runs all 4 tasks via bin/thread_runner (C / pthreads).
+    -s             Subshell mode: each task runs inside an explicit subshell ( ) &.
+    -l <dir>       Override the log directory (default: /var/log/sccs).
+    -r             Restore/reset: recompute file integrity baseline, clear IP
+                   blacklist. Requires root.
+    -a             Autoblock mode: automatically apply iptables rules to block
+                   flagged IPs and terminate unauthorized sessions. Requires root.
+    -e <file>      Export a surveillance report to <file> and exit.
+    -n <N>         Override failed-login threshold for brute-force detection
+                   (default: 5).
+    -v             Verbose mode: print all log lines to terminal (default: log
+                   to file only).
+    -i <seconds>   Polling interval for Tasks 2 and 4 (default: 5).
+
+EXIT CODES
+    0    Success / clean shutdown
+    1    Generic error (SCCS already running, etc.)
+    100  Unknown option
+    101  Missing mandatory <target> argument
+    102  Operation requires root privileges
+    103  Cannot create or access log directory
+    104  Invalid or unresolvable target
+    105  Invalid parameter value (-n or -i)
+    106  Required dependency missing
+    107  bin/thread_runner not found and compilation failed
+
+EXAMPLES
+    sccs -h
+    sudo sccs -t -a all
+    sudo sccs -f -n 10 192.168.1.1
+    sudo sccs -s -l /tmp/sccs_logs -e /tmp/report.txt all
+    sudo sccs -r all
+
+FILES
+    conf/watched_files.conf   Files monitored for integrity (one path per line)
+    conf/whitelist.conf       Whitelisted usernames
+    conf/ip_blacklist.conf    Blacklisted IPs (managed at runtime)
+    var/.integrity_hashes     SHA256 baseline hashes
+    var/sccs.pid              PID of the running daemon
+    /var/log/sccs/history.log Default log file
+
+AUTHOR
+    Team-B12 | ENSET Mohammedia 2026
+EOF
+}
+
+# ── Parse options ─────────────────────────────────────────────────────────
+while getopts ":hftsl:rae:n:vi:" opt; do
+    case "$opt" in
+        h) show_help; exit 0 ;;
+        f) MODE="fork" ;;
+        t) MODE="thread" ;;
+        s) MODE="subshell" ;;
+        l) LOG_DIR="$OPTARG" ;;
+        r) RESET=1 ;;
+        a) AUTOBLOCK=1 ;;
+        e) EXPORT_FILE="$OPTARG" ;;
+        n) THRESHOLD="$OPTARG" ;;
+        v) VERBOSE=1; export VERBOSE ;;
+        i) INTERVAL="$OPTARG" ;;
+        :)
+            log_error "Option -${OPTARG} requires an argument"
+            show_help
+            exit 100
+            ;;
+        ?)
+            log_error "Unknown option: -${OPTARG}"
+            show_help
+            exit 100
+            ;;
+    esac
+done
+shift $(( OPTIND - 1 ))
+
+TARGET="${1:-}"
+
+# ── Validate arguments ────────────────────────────────────────────────────
+
+if [[ -z "$TARGET" ]]; then
+    log_error "Missing mandatory argument: <target>"
+    show_help
+    exit 101
+fi
+
+# Root check for privileged operations
+if [[ $RESET -eq 1 || $AUTOBLOCK -eq 1 ]]; then
+    check_root
+fi
+
+# Validate target
+check_target "$TARGET"
+
+# Validate -n and -i
+if [[ "$THRESHOLD" != "5" ]]; then
+    check_n_arg "$THRESHOLD"
+fi
+check_interval_arg "$INTERVAL"
+
+# Validate -e export path
+if [[ -n "$EXPORT_FILE" ]]; then
+    check_export_file "$EXPORT_FILE"
+fi
+
+# Set up log directory and file
+if [[ -z "$LOG_DIR" ]]; then
+    LOG_DIR="/var/log/sccs"
+fi
+ensure_log_dir "$LOG_DIR"
+LOG_FILE="${LOG_DIR}/history.log"
+export LOG_FILE
+
+# Verify hard dependencies
+check_dependencies
+
+# ── Reset mode (-r) ───────────────────────────────────────────────────────
+do_reset() {
+    log_info "[SCCS] Reset requested — clearing blacklist and re-baselining integrity hashes"
+
+    # Clear IP blacklist (keep comment header)
+    {
+        echo "# SCCS IP blacklist — one IP per line"
+        echo "# Managed automatically at runtime; edit with care"
+    } > "${SCCS_ROOT}/conf/ip_blacklist.conf"
+    log_info "[SCCS] ip_blacklist.conf cleared"
+
+    # Recompute SHA256 baseline
+    > "${SCCS_ROOT}/var/.integrity_hashes"
+    while IFS= read -r fpath; do
+        [[ -z "$fpath" || "$fpath" =~ ^# ]] && continue
+        if [[ -f "$fpath" ]]; then
+            local local_hash
+            local_hash="$(sha256sum "$fpath" 2>/dev/null | awk '{print $1}')"
+            if [[ -n "$local_hash" ]]; then
+                echo "${local_hash}  ${fpath}" >> "${SCCS_ROOT}/var/.integrity_hashes"
+                log_info "[SCCS] Baseline set for ${fpath}"
+            else
+                log_error "[SCCS] Cannot hash ${fpath} (permission denied?)"
+            fi
+        else
+            log_error "[SCCS] Watched file not found: ${fpath}"
+        fi
+    done < "${SCCS_ROOT}/conf/watched_files.conf"
+
+    log_info "[SCCS] Reset complete"
+}
+
+if [[ $RESET -eq 1 ]]; then
+    do_reset
+    exit 0
+fi
+
+# ── Export mode (-e) ──────────────────────────────────────────────────────
+do_export() {
+    local outfile="$1"
+    log_info "[SCCS] Generating report → ${outfile}"
+    {
+        echo "SCCS Surveillance Report"
+        echo "Generated : $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "Target    : ${TARGET}"
+        echo "Log file  : ${LOG_FILE}"
+        echo "---"
+        if [[ -f "$LOG_FILE" ]]; then
+            echo "Total lines   : $(wc -l < "$LOG_FILE")"
+            echo "Errors        : $(grep -c ' ERROR : ' "$LOG_FILE" 2>/dev/null || echo 0)"
+            echo "BruteForce    : $(grep -c '\[BRUTEFORCE\]' "$LOG_FILE" 2>/dev/null || echo 0)"
+            echo "Integrity     : $(grep -c '\[INTEGRITY-ALERT\]' "$LOG_FILE" 2>/dev/null || echo 0)"
+            echo "User alerts   : $(grep -c '\[USER-ALERT\]' "$LOG_FILE" 2>/dev/null || echo 0)"
+            echo "TCP alerts    : $(grep -c '\[TCP-ALERT\]' "$LOG_FILE" 2>/dev/null || echo 0)"
+            echo "---"
+            echo "Last 20 log entries:"
+            tail -20 "$LOG_FILE"
+        else
+            echo "(No log file found at ${LOG_FILE})"
+        fi
+    } > "$outfile"
+    log_info "[SCCS] Report exported to ${outfile}"
+}
+
+if [[ -n "$EXPORT_FILE" ]]; then
+    do_export "$EXPORT_FILE"
+    exit 0
+fi
+
+# ── PID file management ───────────────────────────────────────────────────
+write_pid() {
+    echo "$$" > "${SCCS_ROOT}/var/sccs.pid"
+}
+
+remove_pid() {
+    rm -f "${SCCS_ROOT}/var/sccs.pid"
+}
+
+# ── Single-instance guard — write PID immediately to close race window ────
+check_pid_file
+write_pid
+
+# ── Check binaries for fork/subshell/thread modes ────────────────────────
+if [[ "$MODE" == "thread" ]]; then
+    check_thread_runner
+else
+    check_inotify_watcher
+fi
+
+# ── Signal handling & cleanup ─────────────────────────────────────────────
+declare -a CHILD_PIDS=()
+
+cleanup() {
+    trap '' SIGINT SIGTERM  # prevent re-entrancy
+    echo ""
+    log_info "[SCCS] Shutdown signal received — stopping daemon (PID=$$)..."
+
+    # Send SIGTERM to the entire process group so every descendant
+    # (thread_runner, bash tasks, tail -F, inotify_watcher) is signalled.
+    # We ignore SIGTERM ourselves (trap '' above) so this bash continues.
+    kill -TERM -- -"$$" 2>/dev/null || true
+    sleep 2
+
+    # Clean up runtime state files and PID before SIGKILL (which also kills us)
+    rm -f "${SCCS_ROOT}/var/.seen_tcp" \
+          "${SCCS_ROOT}/var/.seen_tcp.current" \
+          "${SCCS_ROOT}/var/.seen_users" \
+          "${SCCS_ROOT}/var/.seen_users.current" \
+          "${SCCS_ROOT}/var/.flagged_tcp"
+    remove_pid
+    log_info "[SCCS] Daemon stopped cleanly"
+
+    # Force-kill any survivors (including this process — exit 0 below is a fallback)
+    kill -KILL -- -"$$" 2>/dev/null || true
+    exit 0
+}
+
+trap cleanup SIGINT SIGTERM
+
+# ── Startup banner ────────────────────────────────────────────────────────
+print_banner() {
+    local mode_label="${MODE:-sequential}"
+    local autoblock_label
+    autoblock_label="$( [[ $AUTOBLOCK -eq 1 ]] && echo "ENABLED (-a)" || echo "disabled" )"
+
+    echo "[SCCS] Starting real-time surveillance daemon (PID=$$)"
+    echo "[SCCS] Mode       : ${mode_label}"
+    echo "[SCCS] Target     : ${TARGET}"
+    echo "[SCCS] Autoblock  : ${autoblock_label}"
+    echo "[SCCS] Interval   : ${INTERVAL}s"
+    echo "[SCCS] Threshold  : ${THRESHOLD} failed logins"
+    echo "[SCCS] Log file   : ${LOG_FILE}"
+    echo "[SCCS] Press Ctrl+C to stop."
+    echo ""
+}
+
+# ── Execution modes ───────────────────────────────────────────────────────
+
+start_fork_mode() {
+    log_info "[SCCS] Starting in FORK mode — each task as a separate child process"
+
+    # Task 1: bruteforce (blocking — tail -F)
+    bash "${SCCS_ROOT}/lib/bruteforce.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" "$THRESHOLD" &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 1 (bruteforce) forked — PID ${CHILD_PIDS[-1]}"
+
+    # Task 2: TCP monitor (internal loop)
+    bash "${SCCS_ROOT}/lib/tcp_monitor.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 2 (tcp_monitor) forked — PID ${CHILD_PIDS[-1]}"
+
+    # Task 3: integrity (inotify_watcher | integrity.sh — wrap in setsid for group kill)
+    setsid bash -c \
+        "'${SCCS_ROOT}/bin/inotify_watcher' \
+            '${SCCS_ROOT}/conf/watched_files.conf' \
+            '${SCCS_ROOT}' \
+            | bash '${SCCS_ROOT}/lib/integrity.sh' \
+                '${AUTOBLOCK}' '${TARGET}' '${LOG_FILE}' '${INTERVAL}'" &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 3 (integrity) forked — PID ${CHILD_PIDS[-1]}"
+
+    # Task 4: user monitor (internal loop)
+    bash "${SCCS_ROOT}/lib/user_monitor.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 4 (user_monitor) forked — PID ${CHILD_PIDS[-1]}"
+
+    log_info "[SCCS] All 4 tasks running. Child PIDs: ${CHILD_PIDS[*]}"
+    wait
+}
+
+start_subshell_mode() {
+    log_info "[SCCS] Starting in SUBSHELL mode — each task in an explicit subshell"
+
+    # Task 1
+    ( bash "${SCCS_ROOT}/lib/bruteforce.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" "$THRESHOLD" ) &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 1 (bruteforce) subshell — PID ${CHILD_PIDS[-1]}"
+
+    # Task 2
+    ( bash "${SCCS_ROOT}/lib/tcp_monitor.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" ) &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 2 (tcp_monitor) subshell — PID ${CHILD_PIDS[-1]}"
+
+    # Task 3
+    ( "${SCCS_ROOT}/bin/inotify_watcher" \
+        "${SCCS_ROOT}/conf/watched_files.conf" \
+        "${SCCS_ROOT}" \
+        | bash "${SCCS_ROOT}/lib/integrity.sh" \
+            "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" ) &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 3 (integrity) subshell — PID ${CHILD_PIDS[-1]}"
+
+    # Task 4
+    ( bash "${SCCS_ROOT}/lib/user_monitor.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" ) &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 4 (user_monitor) subshell — PID ${CHILD_PIDS[-1]}"
+
+    log_info "[SCCS] All 4 tasks running. Child PIDs: ${CHILD_PIDS[*]}"
+    wait
+}
+
+start_thread_mode() {
+    log_info "[SCCS] Starting in THREAD mode — executing bin/thread_runner"
+
+    "${SCCS_ROOT}/bin/thread_runner" \
+        "$AUTOBLOCK" \
+        "$TARGET" \
+        "${LOG_FILE}" \
+        "$INTERVAL" \
+        "${SCCS_ROOT}" \
+        "$THRESHOLD" &
+    THREAD_PID=$!
+    CHILD_PIDS+=($THREAD_PID)
+
+    log_info "[SCCS] thread_runner started — PID ${THREAD_PID}"
+
+    wait "$THREAD_PID"
+}
+
+start_sequential_mode() {
+    log_info "[SCCS] Starting in SEQUENTIAL mode"
+    log_info "[SCCS] Long-running tasks are started once"
+
+    # Task 1: brute-force SSH monitor
+    bash "${SCCS_ROOT}/lib/bruteforce.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" "$THRESHOLD" &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 1 (bruteforce) started — PID ${CHILD_PIDS[-1]}"
+
+    # Task 3: integrity monitor using inotify
+    setsid bash -c \
+        "'${SCCS_ROOT}/bin/inotify_watcher' \
+            '${SCCS_ROOT}/conf/watched_files.conf' \
+            '${SCCS_ROOT}' \
+            | bash '${SCCS_ROOT}/lib/integrity.sh' \
+                '${AUTOBLOCK}' '${TARGET}' '${LOG_FILE}' '${INTERVAL}'" &
+    CHILD_PIDS+=($!)
+    log_info "[SCCS] Task 3 (integrity) started — PID ${CHILD_PIDS[-1]}"
+
+    # Task 2: TCP monitor
+    bash "${SCCS_ROOT}/lib/tcp_monitor.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" "$THRESHOLD" &
+    TCP_PID=$!
+    CHILD_PIDS+=($TCP_PID)
+    log_info "[SCCS] Task 2 (TCP monitor) started — PID ${TCP_PID}"
+
+    # Task 4: user monitor
+    bash "${SCCS_ROOT}/lib/user_monitor.sh" \
+        "$AUTOBLOCK" "$TARGET" "$LOG_FILE" "$INTERVAL" &
+    USER_PID=$!
+    CHILD_PIDS+=($USER_PID)
+    log_info "[SCCS] Task 4 (user monitor) started — PID ${USER_PID}"
+
+    wait
+}
+
+# ── Main dispatch ─────────────────────────────────────────────────────────
+print_banner
+log_info "[SCCS] Daemon starting (PID=$$, mode=${MODE:-sequential}, target=${TARGET})"
+
+case "$MODE" in
+    fork)       start_fork_mode ;;
+    thread)     start_thread_mode ;;
+    subshell)   start_subshell_mode ;;
+    *)          start_sequential_mode ;;
+esac
